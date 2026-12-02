@@ -1,11 +1,13 @@
 import hashlib, hmac, json, os, secrets, struct, sys, time, threading
 from collections import deque
+from itertools import islice
+from updater import UpdateCheck, install_update, VERSION
 from pairing import Identity, fingerprint, session_key, proof
 from pathlib import Path
 import serial
 from serial.tools import list_ports
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QThread, Signal, QTimer
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QVBoxLayout, QHBoxLayout,
  QComboBox, QLineEdit, QPushButton, QTextEdit, QFileDialog, QProgressBar, QMessageBox)
 
@@ -69,13 +71,22 @@ class Wire:
         return line
     def send(self,blob,progress=False):
         count=(len(blob)+21)//22
-        for i,p in enumerate(packets(blob)):
-            self.check();self.s.write(b"S"+p)
-            deadline=time.monotonic()+3
+        source=iter(packets(blob));done=0;start=time.monotonic();last=0
+        while True:
+            batch=list(islice(source,8))
+            if not batch:break
+            self.check();self.s.write(b"B"+bytes([len(batch)])+b"".join(batch))
+            deadline=time.monotonic()+5
             while time.monotonic()<deadline:
                 if self.read()==b"OK":break
-            else:raise TimeoutError("Radio acknowledgement timed out")
-            if progress:self.worker.progress.emit((i+1)*100//count)
+            else:raise TimeoutError("Radio batch acknowledgement timed out")
+            done+=len(batch)
+            elapsed=max(time.monotonic()-start,0.001)
+            if progress and (elapsed-last>=0.25 or done==count):
+                sent=min(done*22,len(blob));speed=sent/elapsed
+                self.worker.progress.emit(done*100//count)
+                self.worker.speed.emit(f"{speed/1024:.1f} KiB/s • ETA {(len(blob)-sent)/max(speed,1):.0f}s")
+                last=elapsed
     def receive(self,timeout=None):
         deadline=None if timeout is None else time.monotonic()+timeout
         while not self.inbox:
@@ -85,7 +96,7 @@ class Wire:
         return self.inbox.popleft()
 
 class Worker(QThread):
-    log=Signal(str); progress=Signal(int); pairing=Signal(str)
+    log=Signal(str); progress=Signal(int); pairing=Signal(str); speed=Signal(str)
     def __init__(self,port,folder,job=None):
         super().__init__();self.port=port;self.folder=Path(folder);self.job=job
         self.answer=threading.Event(); self.approved=False
@@ -144,12 +155,12 @@ class Worker(QThread):
     def run(self):
         try:
             identity=Identity(Path.cwd()/".airlink-pairings",self.port)
-            with serial.Serial(self.port,115200,timeout=0.25,write_timeout=3) as s:
+            with serial.Serial(self.port,500000,timeout=0.25,write_timeout=3) as s:
                 time.sleep(2.5);s.reset_input_buffer();s.write(b"?")
                 deadline=time.monotonic()+3
                 while time.monotonic()<deadline:
-                    if s.readline().strip()==b"READY":break
-                else:raise RuntimeError("Board not ready; check firmware and radio")
+                    if s.readline().strip()==b"READY3":break
+                else:raise RuntimeError("Board not ready; flash AirLink v3 firmware on BOTH boards")
                 self.log.emit("Radio ready — automatic encryption enabled")
                 w=Wire(s,self)
                 if self.job is not None:self.send_job(w,identity)
@@ -166,7 +177,7 @@ class Worker(QThread):
 class Window(QWidget):
     def __init__(self):
         super().__init__(); self.worker=None;self.folder=Path.cwd()/"received"
-        self.setWindowTitle("AirLink — Secure wireless transfer");self.resize(760,650)
+        self.setWindowTitle("AirLink "+VERSION+" — Secure wireless transfer");self.resize(760,650)
         layout=QVBoxLayout(self);layout.setContentsMargins(28,24,28,24);layout.setSpacing(12)
         title=QLabel("AirLink");title.setObjectName("title");layout.addWidget(title)
         layout.addWidget(QLabel("AES-256-GCM  /  NRF24L01+  /  Offline wireless"))
@@ -181,9 +192,30 @@ class Window(QWidget):
         row=QHBoxLayout();folder=QPushButton("Choose output folder");folder.clicked.connect(self.choose_folder);row.addWidget(folder)
         self.stop=QPushButton("Stop");self.stop.setEnabled(False);self.stop.clicked.connect(self.stop_worker);row.addWidget(self.stop);layout.addLayout(row)
         self.bar=QProgressBar();layout.addWidget(self.bar)
+        self.speed=QLabel("Transfer speed —");layout.addWidget(self.speed)
+        self.update_button=QPushButton("Check for updates");self.update_button.clicked.connect(lambda:self.check_update(True));layout.addWidget(self.update_button)
         self.log=QTextEdit();self.log.setReadOnly(True);layout.addWidget(self.log,1)
         self.setStyleSheet("QWidget{background:#101722;color:#e9eef7;font-size:14px} QLabel#title{font-size:36px;font-weight:700;color:#8ecbff} QLineEdit,QComboBox,QTextEdit{background:#1a2535;border:1px solid #35445a;border-radius:10px;padding:9px} QPushButton{background:#263e58;border:1px solid #45617e;border-radius:10px;padding:11px} QPushButton:hover{background:#365b80} QPushButton:disabled{color:#78889a} QProgressBar{border:1px solid #35445a;border-radius:8px;text-align:center} QProgressBar::chunk{background:#3b82f6;border-radius:7px}")
         self.refresh()
+        self.update_check=None;self.update_info=None
+        QTimer.singleShot(1000,lambda:self.check_update(False))
+    def check_update(self,manual=False):
+        if self.update_check and self.update_check.isRunning():return
+        self.update_check=UpdateCheck(manual)
+        self.update_check.result.connect(self.update_result)
+        self.update_check.start()
+    def update_result(self,info):
+        if not info.get("available"):
+            if info.get("manual"):QMessageBox.information(self,"AirLink updates",info["message"])
+            else:self.log.append(info["message"])
+            return
+        if self.worker and self.worker.isRunning():
+            self.log.append("Update available; stop transfer and check again.");return
+        answer=QMessageBox.question(self,"Update available",info["message"]+"\n\nUpdate now?",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)
+        if answer==QMessageBox.Yes:
+            try:
+                if install_update(info):self.close()
+            except Exception as e:QMessageBox.warning(self,"Update",str(e))
     def refresh(self):
         self.port.clear()
         for p in list_ports.comports():self.port.addItem(p.device)
@@ -211,7 +243,7 @@ class Window(QWidget):
         except ValueError as e:QMessageBox.warning(self,"AirLink",str(e));return
         self.bar.setValue(0)
         self.worker=Worker(self.port.currentText(),self.folder,job)
-        self.worker.log.connect(self.log.append);self.worker.progress.connect(self.bar.setValue)
+        self.worker.log.connect(self.log.append);self.worker.progress.connect(self.bar.setValue);self.worker.speed.connect(self.speed.setText)
         self.worker.pairing.connect(self.confirm_pairing)
         self.worker.finished.connect(self.idle)
         for b in (self.send,self.file,self.listen):b.setEnabled(False)
@@ -225,6 +257,8 @@ class Window(QWidget):
         if self.worker and self.worker.isRunning():
             self.worker.requestInterruption()
             if not self.worker.wait(5000):event.ignore();return
+        if self.update_check and self.update_check.isRunning():
+            if not self.update_check.wait(1000):event.ignore();return
         event.accept()
 
 if __name__=="__main__":
