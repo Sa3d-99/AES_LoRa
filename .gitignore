@@ -7,3 +7,5 @@ build/
 dist/
 AirLink.spec
 .pytest_cache/
+
+.airlink-pairings/
