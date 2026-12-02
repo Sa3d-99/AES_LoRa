@@ -39,8 +39,8 @@ void setup(){
  digitalWrite(CE,LOW);digitalWrite(CSN,HIGH);digitalWrite(SCK_PIN,LOW);
  delay(100);
  regWrite(0x00,0x0C);regWrite(0x01,0x03);regWrite(0x02,0x02);
- regWrite(0x03,0x03);regWrite(0x04,0x5F);regWrite(0x05,76);
- regWrite(0x06,0x0A);regWrite(0x1C,0);regWrite(0x1D,0);
+ regWrite(0x03,0x03);regWrite(0x04,0x7F);regWrite(0x05,76);
+ regWrite(0x06,0x02);regWrite(0x1C,0);regWrite(0x1D,0);
  writeBytes(0x20|0x10,TX_ADDR,5);
  writeBytes(0x20|0x0A,TX_ADDR,5);
  writeBytes(0x20|0x0B,RX_ADDR,5);
@@ -49,26 +49,30 @@ void setup(){
  if(regRead(0x05)!=76||regRead(0x03)!=3){
   while(true){Serial.println(F("ERROR RADIO"));delay(1000);}
  }
- regWrite(0x00,0x0F);delay(5);listen();Serial.println(F("READY3"));
+ regWrite(0x00,0x0F);delay(5);listen();Serial.println(F("READY31"));
 }
 void loop(){
  if(Serial.available()){
   int c=Serial.read();
-  if(c=='?')Serial.println(F("READY3"));
+  if(c=='?')Serial.println(F("READY31"));
   if(c=='B'){
    uint8_t count;
-   if(Serial.readBytes((char*)&count,1)!=1 || count<1 || count>8){Serial.println("ERROR BATCH");return;}
-   uint8_t batch[8][32];
+   if(Serial.readBytes((char*)&count,1)!=1 || count<1 || count>4){Serial.println("ERROR BATCH");return;}
+   uint8_t batch[4][32];
    if(Serial.readBytes((char*)batch,count*32)!=count*32){Serial.println("ERROR SERIAL");return;}
    bool ok=true;
    
    for(uint8_t i=0;i<count;i++){
-    if(!transmit(batch[i])){ok=false;break;}
+    bool sent=false;
+    for(uint8_t attempt=0;attempt<3 && !sent;attempt++){
+     sent=transmit(batch[i]);if(!sent)delay(3);
+    }
+    if(!sent){Serial.print(F("ERROR RF packet "));Serial.println(i+1);ok=false;break;}
     // Allow the remote MCU to drain its three-packet RX FIFO.
-    delayMicroseconds(350);
+    delayMicroseconds(1000);
    }
    
-   Serial.println(ok?"OK":"ERROR RF");
+   if(ok)Serial.println("OK");
   }
  }
  while(!(regRead(0x17)&1)){
