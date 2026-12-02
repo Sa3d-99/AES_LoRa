@@ -1,4 +1,6 @@
-import hashlib, json, os, secrets, struct, sys, time, tempfile
+import hashlib, hmac, json, os, secrets, struct, sys, time, threading
+from collections import deque
+from pairing import Identity, fingerprint, session_key, proof
 from pathlib import Path
 import serial
 from serial.tools import list_ports
@@ -8,7 +10,7 @@ from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QVBoxLayout, QHBox
  QComboBox, QLineEdit, QPushButton, QTextEdit, QFileDialog, QProgressBar, QMessageBox)
 
 LIMIT = 10*1024*1024
-AAD = b"AirLink-v1"
+AAD = b"AirLink-v2"
 def seal(key, name, data):
     meta = json.dumps({"name":name,"size":len(data),"sha256":hashlib.sha256(data).hexdigest()}).encode()
     nonce = os.urandom(12)
@@ -49,54 +51,115 @@ class Assembly:
         if end:
             blob=bytes(self.data);self.reset();return blob
 
+class Wire:
+    def __init__(self,s,worker):
+        self.s=s; self.worker=worker; self.assembly=Assembly(); self.inbox=deque()
+    def check(self):
+        if self.worker.isInterruptionRequested():raise InterruptedError("Stopped")
+    def read(self):
+        self.check()
+        line=self.s.readline().strip()
+        if line==b"DATA":
+            p=self.s.read(32)
+            if len(p)!=32:self.assembly.reset();raise ValueError("Short serial frame")
+            blob=self.assembly.feed(p)
+            if blob is not None:self.inbox.append(blob)
+            return b""
+        if line.startswith(b"ERROR"):raise RuntimeError(line.decode(errors="replace"))
+        return line
+    def send(self,blob,progress=False):
+        count=(len(blob)+21)//22
+        for i,p in enumerate(packets(blob)):
+            self.check();self.s.write(b"S"+p)
+            deadline=time.monotonic()+3
+            while time.monotonic()<deadline:
+                if self.read()==b"OK":break
+            else:raise TimeoutError("Radio acknowledgement timed out")
+            if progress:self.worker.progress.emit((i+1)*100//count)
+    def receive(self,timeout=None):
+        deadline=None if timeout is None else time.monotonic()+timeout
+        while not self.inbox:
+            self.check()
+            if deadline is not None and time.monotonic()>=deadline:raise TimeoutError("Peer response timed out")
+            self.read()
+        return self.inbox.popleft()
+
 class Worker(QThread):
-    log=Signal(str); progress=Signal(int); completed=Signal()
-    def __init__(self,port,key,folder,job=None):
-        super().__init__();self.port=port;self.key=key;self.folder=Path(folder);self.job=job
+    log=Signal(str); progress=Signal(int); pairing=Signal(str)
+    def __init__(self,port,folder,job=None):
+        super().__init__();self.port=port;self.folder=Path(folder);self.job=job
+        self.answer=threading.Event(); self.approved=False
+    def approve(self,yes):
+        self.approved=yes;self.answer.set()
+    def confirm(self,identity,peer):
+        if not identity.needs_approval(peer):return
+        self.answer.clear();self.approved=False
+        self.pairing.emit(fingerprint(identity.public,peer))
+        deadline=time.monotonic()+120
+        while not self.answer.wait(0.2):
+            if self.isInterruptionRequested():raise InterruptedError("Stopped")
+            if time.monotonic()>deadline:raise TimeoutError("Pairing approval timed out")
+        if not self.approved:raise ValueError("Pairing declined")
+    def send_job(self,w,identity):
+        name,data=self.job
+        hello=b"H"+identity.public+os.urandom(16)
+        w.send(hello);reply=w.receive(20)
+        if len(reply)!=49 or reply[:1]!=b"R":raise ValueError("Invalid peer handshake")
+        peer=reply[1:33];key=session_key(identity.private,peer,hello,reply)
+        self.confirm(identity,peer)
+        ready=w.receive(150)
+        if not hmac.compare_digest(ready,b"C"+proof(key,b"ready")):raise ValueError("Peer authentication failed")
+        if identity.peer is None:identity.trust(peer)
+        self.log.emit("Secure session established — AES-256-GCM")
+        blob=seal(key,name,data)
+        w.send(b"D"+blob,True)
+        ack=w.receive(30)
+        if not hmac.compare_digest(ack,b"A"+proof(key,b"saved",hashlib.sha256(blob).digest())):
+            raise ValueError("Receiver did not authenticate delivery")
+        self.log.emit("Delivered: receiver authenticated and saved "+name)
+    def receive_job(self,w,identity,hello):
+        if len(hello)!=49 or hello[:1]!=b"H":raise ValueError("Expected peer handshake")
+        peer=hello[1:33]
+        identity.needs_approval(peer)
+        reply=b"R"+identity.public+os.urandom(16)
+        key=session_key(identity.private,peer,hello,reply)
+        time.sleep(0.12);w.send(reply)
+        self.confirm(identity,peer)
+        time.sleep(0.12);w.send(b"C"+proof(key,b"ready"))
+        self.log.emit("Secure session established — awaiting encrypted file")
+        # Radio is intentionally slow; a complete 10 MiB transfer can take hours.
+        message=w.receive(12*60*60)
+        if message[:1]!=b"D":raise ValueError("Expected encrypted data")
+        blob=message[1:]
+        name,data=unpack(key,blob)
+        self.folder.mkdir(parents=True,exist_ok=True)
+        target=self.folder/(secrets.token_hex(6)+"_"+name)
+        with target.open("xb") as out:out.write(data)
+        if identity.peer is None:identity.trust(peer)
+        self.progress.emit(100);self.log.emit("Authenticated and saved: "+str(target))
+        if name=="message.txt":self.log.emit(data.decode("utf-8",errors="replace"))
+        time.sleep(0.12);w.send(b"A"+proof(key,b"saved",hashlib.sha256(blob).digest()))
     def run(self):
         try:
+            identity=Identity(Path.cwd()/".airlink-pairings",self.port)
             with serial.Serial(self.port,115200,timeout=0.25,write_timeout=3) as s:
                 time.sleep(2.5);s.reset_input_buffer();s.write(b"?")
-                if s.readline().strip()!=b"READY":raise RuntimeError("Board not ready; check firmware and radio")
-                self.log.emit("Radio ready")
-                if self.job is not None:
-                    name,data=self.job;blob=seal(self.key,name,data)
-                    count=(len(blob)+21)//22
-                    start=time.monotonic()
-                    for i,p in enumerate(packets(blob)):
-                        if self.isInterruptionRequested():return
-                        s.write(b"S"+p); deadline=time.monotonic()+3
-                        while time.monotonic()<deadline:
-                            line=s.readline().strip()
-                            if line==b"OK":break
-                            if line==b"DATA":s.read(32)
-                            elif line.startswith(b"ERROR"):raise RuntimeError(line.decode())
-                        else:raise TimeoutError("Radio acknowledgement timed out")
-                        self.progress.emit((i+1)*100//count)
-                    self.log.emit(f"Radio ACKs complete in {time.monotonic()-start:.1f}s. Confirm verification on receiver.")
+                deadline=time.monotonic()+3
+                while time.monotonic()<deadline:
+                    if s.readline().strip()==b"READY":break
+                else:raise RuntimeError("Board not ready; check firmware and radio")
+                self.log.emit("Radio ready — automatic encryption enabled")
+                w=Wire(s,self)
+                if self.job is not None:self.send_job(w,identity)
                 else:
-                    a=Assembly();seen=set()
                     while not self.isInterruptionRequested():
-                        line=s.readline().strip()
-                        if line==b"DATA":
-                            p=s.read(32)
-                            if len(p)!=32: a.reset();self.log.emit("Short serial frame");continue
-                            try:
-                                blob=a.feed(p)
-                                if blob is None:continue
-                                digest=hashlib.sha256(blob).digest()
-                                if digest in seen:raise ValueError("Replay rejected in current session")
-                                name,data=unpack(self.key,blob)
-                                self.folder.mkdir(parents=True,exist_ok=True)
-                                target=self.folder/(secrets.token_hex(6)+"_"+name)
-                                with target.open("xb") as f:f.write(data)
-                                seen.add(digest)
-                                self.progress.emit(100);self.log.emit("Authenticated and saved: "+str(target))
-                                if name=="message.txt":self.log.emit(data.decode("utf-8",errors="replace"))
-                            except Exception as e:self.log.emit("Rejected: "+(str(e) or type(e).__name__))
-                        elif line.startswith(b"ERROR"):self.log.emit(line.decode())
-        except Exception as e:self.log.emit("Error: "+str(e))
-        finally:self.completed.emit()
+                        try:self.receive_job(w,identity,w.receive())
+                        except InterruptedError:break
+                        except Exception as e:
+                            self.log.emit("Rejected: "+(str(e) or type(e).__name__))
+                            w.assembly.reset();w.inbox.clear()
+        except InterruptedError:self.log.emit("Stopped")
+        except Exception as e:self.log.emit("Error: "+(str(e) or type(e).__name__))
 
 class Window(QWidget):
     def __init__(self):
@@ -107,10 +170,7 @@ class Window(QWidget):
         layout.addWidget(QLabel("AES-256-GCM  /  NRF24L01+  /  Offline wireless"))
         row=QHBoxLayout();self.port=QComboBox();row.addWidget(self.port,1)
         refresh=QPushButton("Refresh ports");refresh.clicked.connect(self.refresh);row.addWidget(refresh);layout.addLayout(row)
-        self.key=QLineEdit();self.key.setPlaceholderText("Shared key — 64 hexadecimal characters");self.key.setEchoMode(QLineEdit.Password)
-        row=QHBoxLayout();row.addWidget(self.key,1)
-        generate=QPushButton("Generate key");generate.clicked.connect(self.generate);row.addWidget(generate)
-        show=QPushButton("Show / hide");show.clicked.connect(lambda:self.key.setEchoMode(QLineEdit.Normal if self.key.echoMode()==QLineEdit.Password else QLineEdit.Password));row.addWidget(show);layout.addLayout(row)
+        layout.addWidget(QLabel("Automatic encryption • First connection: compare pairing codes"))
         self.message=QTextEdit();self.message.setPlaceholderText("Write a message…");self.message.setMaximumHeight(110);layout.addWidget(self.message)
         row=QHBoxLayout();self.send=QPushButton("Send message");self.file=QPushButton("Send file");self.listen=QPushButton("Start receiver")
         self.send.clicked.connect(self.send_message);self.file.clicked.connect(self.send_file);self.listen.clicked.connect(lambda:self.start(None))
@@ -125,8 +185,9 @@ class Window(QWidget):
     def refresh(self):
         self.port.clear()
         for p in list_ports.comports():self.port.addItem(p.device)
-    def generate(self):
-        self.key.setText(secrets.token_hex(32));self.log.append("Key generated. Copy securely to the other app before use.")
+    def confirm_pairing(self,code):
+        answer=QMessageBox.question(self,"Verify peer","Compare this code on BOTH laptops:\n\n"+code+"\n\nDo they match exactly?",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)
+        if self.worker:self.worker.approve(answer==QMessageBox.Yes)
     def choose_folder(self):
         p=QFileDialog.getExistingDirectory(self,"Output folder",str(self.folder))
         if p:self.folder=Path(p);self.log.append("Output: "+p)
@@ -143,14 +204,13 @@ class Window(QWidget):
     def start(self,job):
         if self.worker and self.worker.isRunning():return
         try:
-            key=bytes.fromhex(self.key.text())
-            if len(key)!=32:raise ValueError("Enter a 32-byte key (64 hex characters)")
             if not self.port.currentText():raise ValueError("Select a serial port")
             if job and len(job[1])>LIMIT:raise ValueError("File limit is 10 MiB")
         except ValueError as e:QMessageBox.warning(self,"AirLink",str(e));return
         self.bar.setValue(0)
-        self.worker=Worker(self.port.currentText(),key,self.folder,job)
+        self.worker=Worker(self.port.currentText(),self.folder,job)
         self.worker.log.connect(self.log.append);self.worker.progress.connect(self.bar.setValue)
+        self.worker.pairing.connect(self.confirm_pairing)
         self.worker.finished.connect(self.idle)
         for b in (self.send,self.file,self.listen):b.setEnabled(False)
         self.stop.setEnabled(True);self.worker.start()
