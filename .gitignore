@@ -2,3 +2,8 @@
 __pycache__/
 received/
 *.key
+
+build/
+dist/
+AirLink.spec
+.pytest_cache/
