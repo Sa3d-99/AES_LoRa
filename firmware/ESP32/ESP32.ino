@@ -8,24 +8,33 @@ RF24 radio(7,8);
 #endif
 const byte a[6]="AIR01",b[6]="AIR02";
 void setup(){
- Serial.begin(115200);
+ Serial.begin(500000);
 #if defined(ARDUINO_ARCH_ESP32)
  SPI.begin(18,34,23,14);
 #endif
  if(!radio.begin()){Serial.println("ERROR RADIO");while(1)delay(100);}
- radio.setChannel(76);radio.setDataRate(RF24_1MBPS);radio.setPALevel(RF24_PA_LOW);
+ radio.setChannel(76);radio.setDataRate(RF24_2MBPS);radio.setPALevel(RF24_PA_LOW);
  radio.setRetries(5,15);radio.setPayloadSize(32);
  radio.openWritingPipe(SIDE==0?a:b);radio.openReadingPipe(1,SIDE==0?b:a);
- radio.startListening();Serial.println("READY");
+ radio.startListening();Serial.println("READY3");
 }
 void loop(){
  if(Serial.available()){
   int c=Serial.read();
-  if(c=='?')Serial.println("READY");
-  if(c=='S'){
-   byte p[32];size_t n=Serial.readBytes((char*)p,32);
-   if(n!=32){Serial.println("ERROR SERIAL");return;}
-   radio.stopListening();bool ok=radio.write(p,32);radio.startListening();
+  if(c=='?')Serial.println("READY3");
+  if(c=='B'){
+   uint8_t count;
+   if(Serial.readBytes((char*)&count,1)!=1 || count<1 || count>8){Serial.println("ERROR BATCH");return;}
+   uint8_t batch[8][32];
+   if(Serial.readBytes((char*)batch,count*32)!=count*32){Serial.println("ERROR SERIAL");return;}
+   bool ok=true;
+   radio.stopListening();
+   for(uint8_t i=0;i<count;i++){
+    if(!radio.write(batch[i],32)){ok=false;break;}
+    // Allow the remote MCU to drain its three-packet RX FIFO.
+    delayMicroseconds(350);
+   }
+   radio.startListening();
    Serial.println(ok?"OK":"ERROR RF");
   }
  }
