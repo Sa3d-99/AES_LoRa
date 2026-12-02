@@ -12,7 +12,7 @@ import urllib.error
 from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
-VERSION="3.0.1"
+VERSION="3.0.2"
 REPO="Sa3d-99/AES_LoRa"
 ROOT=Path(__file__).resolve().parents[1]
 def run(args, cwd=None, timeout=30):
