@@ -17,4 +17,23 @@ class ProtocolTests(unittest.TestCase):
         p=list(packets(seal(os.urandom(32),"x",b"x"*200)))
         a=Assembly();a.feed(p[0])
         with self.assertRaises(ValueError):a.feed(p[2])
+class PairingTests(unittest.TestCase):
+    def test_automatic_key_and_pin(self):
+        from pairing import Identity, session_key, fingerprint, proof
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as folder:
+            a,b=Identity(folder,"A"),Identity(folder,"B")
+            hello=b"H"+a.public+os.urandom(16)
+            reply=b"R"+b.public+os.urandom(16)
+            ka=session_key(a.private,b.public,hello,reply)
+            kb=session_key(b.private,a.public,hello,reply)
+            self.assertEqual(ka,kb)
+            self.assertEqual(fingerprint(a.public,b.public),fingerprint(b.public,a.public))
+            self.assertEqual(unpack(kb,seal(ka,"test.txt",b"hello")),("test.txt",b"hello"))
+            self.assertNotEqual(ka,session_key(a.private,b.public,hello,b"R"+b.public+os.urandom(16)))
+            self.assertEqual(proof(ka,b"ready"),proof(kb,b"ready"))
+            a.trust(b.public)
+            a=Identity(folder,"A")
+            self.assertFalse(a.needs_approval(b.public))
+            with self.assertRaises(ValueError):a.needs_approval(os.urandom(32))
 if __name__=="__main__":unittest.main()
