@@ -1,7 +1,7 @@
 import hashlib, hmac, json, os, secrets, struct, sys, time, threading
 from collections import deque
 from itertools import islice
-from updater import UpdateCheck, install_update, VERSION
+from updater import UpdateCheck, InstallerDownload, launch_installer, install_update, VERSION
 from pairing import Identity, fingerprint, session_key, proof
 from pathlib import Path
 import serial
@@ -197,9 +197,10 @@ class Window(QWidget):
         self.log=QTextEdit();self.log.setReadOnly(True);layout.addWidget(self.log,1)
         self.setStyleSheet("QWidget{background:#101722;color:#e9eef7;font-size:14px} QLabel#title{font-size:36px;font-weight:700;color:#8ecbff} QLineEdit,QComboBox,QTextEdit{background:#1a2535;border:1px solid #35445a;border-radius:10px;padding:9px} QPushButton{background:#263e58;border:1px solid #45617e;border-radius:10px;padding:11px} QPushButton:hover{background:#365b80} QPushButton:disabled{color:#78889a} QProgressBar{border:1px solid #35445a;border-radius:8px;text-align:center} QProgressBar::chunk{background:#3b82f6;border-radius:7px}")
         self.refresh()
-        self.update_check=None;self.update_info=None
+        self.update_check=None;self.update_info=None;self.downloader=None
         QTimer.singleShot(1000,lambda:self.check_update(False))
     def check_update(self,manual=False):
+        if self.downloader and self.downloader.isRunning():return
         if self.update_check and self.update_check.isRunning():return
         self.update_check=UpdateCheck(manual)
         self.update_check.result.connect(self.update_result)
@@ -214,8 +215,23 @@ class Window(QWidget):
         answer=QMessageBox.question(self,"Update available",info["message"]+"\n\nUpdate now?",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)
         if answer==QMessageBox.Yes:
             try:
-                if install_update(info):self.close()
+                if info['kind']=='release':
+                    self.downloader=InstallerDownload(info)
+                    self.downloader.progress.connect(self.bar.setValue)
+                    self.downloader.result.connect(self.download_result)
+                    self.update_button.setEnabled(False)
+                    for b in (self.send,self.file,self.listen):b.setEnabled(False)
+                    self.downloader.start()
+                elif install_update(info):self.close()
             except Exception as e:QMessageBox.warning(self,"Update",str(e))
+    def download_result(self,info):
+        self.update_button.setEnabled(True)
+        for b in (self.send,self.file,self.listen):b.setEnabled(True)
+        if 'error' in info:
+            QMessageBox.warning(self,'Update',info['error']);return
+        try:
+            launch_installer(info['path']);self.close()
+        except Exception as e:QMessageBox.warning(self,'Update',str(e))
     def refresh(self):
         self.port.clear()
         for p in list_ports.comports():self.port.addItem(p.device)
@@ -254,6 +270,8 @@ class Window(QWidget):
         for b in (self.send,self.file,self.listen):b.setEnabled(True)
         self.stop.setEnabled(False)
     def closeEvent(self,event):
+        if self.downloader and self.downloader.isRunning():
+            if not self.downloader.wait(1000):event.ignore();QTimer.singleShot(250,self.close);return
         if self.worker and self.worker.isRunning():
             self.worker.requestInterruption()
             if not self.worker.wait(5000):event.ignore();return
