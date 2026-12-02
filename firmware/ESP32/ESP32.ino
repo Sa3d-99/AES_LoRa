@@ -2,7 +2,7 @@
 #include <SPI.h>
 #include <RF24.h>
 #if defined(ARDUINO_ARCH_ESP32)
-RF24 radio(4,5);
+RF24 radio(21,14);
 #else
 RF24 radio(7,8);
 #endif
@@ -10,7 +10,7 @@ const byte a[6]="AIR01",b[6]="AIR02";
 void setup(){
  Serial.begin(115200);
 #if defined(ARDUINO_ARCH_ESP32)
- SPI.begin(18,19,23,5);
+ SPI.begin(18,34,23,14);
 #endif
  if(!radio.begin()){Serial.println("ERROR RADIO");while(1)delay(100);}
  radio.setChannel(76);radio.setDataRate(RF24_1MBPS);radio.setPALevel(RF24_PA_LOW);
