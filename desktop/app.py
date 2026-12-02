@@ -1,4 +1,4 @@
-import hashlib, hmac, json, os, secrets, struct, sys, time, threading
+import hashlib, hmac, json, os, secrets, struct, sys, time, threading, zlib
 from collections import deque
 from itertools import islice
 from updater import UpdateCheck, InstallerDownload, launch_installer, install_update, VERSION
@@ -12,16 +12,25 @@ from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QVBoxLayout, QHBox
  QComboBox, QLineEdit, QPushButton, QTextEdit, QFileDialog, QProgressBar, QMessageBox)
 
 LIMIT = 10*1024*1024
-AAD = b"AirLink-v2"
+AAD = b"AirLink-v3.1"
+PAYLOAD=27
+BATCH=12
 def seal(key, name, data):
-    meta = json.dumps({"name":name,"size":len(data),"sha256":hashlib.sha256(data).hexdigest()}).encode()
+    compressed=zlib.compress(data,level=3)
+    use_compressed=len(compressed)<len(data)
+    meta = json.dumps({"name":name,"size":len(data),"sha256":hashlib.sha256(data).hexdigest(),"compressed":use_compressed},separators=(",",":")).encode()
     nonce = os.urandom(12)
-    return nonce+AESGCM(key).encrypt(nonce,struct.pack("<I",len(meta))+meta+data,AAD)
+    return nonce+AESGCM(key).encrypt(nonce,struct.pack("<I",len(meta))+meta+(compressed if use_compressed else data),AAD)
 
 def unpack(key, blob):
     p=AESGCM(key).decrypt(blob[:12],blob[12:],AAD)
     n=struct.unpack("<I",p[:4])[0]
     m=json.loads(p[4:4+n]); data=p[4+n:]
+    size=m["size"]
+    if not isinstance(size,int) or not 0<=size<=LIMIT:raise ValueError("Invalid file size")
+    if m.get("compressed"):
+        dec=zlib.decompressobj();data=dec.decompress(data,size+1)
+        if len(data)>size or not dec.eof or dec.unused_data or dec.unconsumed_tail:raise ValueError("Invalid compressed data")
     name=m["name"]
     if not name or name in (".","..") or "/" in name or "\\" in name or "\0" in name:
         raise ValueError("Invalid filename")
@@ -30,25 +39,30 @@ def unpack(key, blob):
     return name,data
 
 def packets(blob):
-    ident=os.urandom(4)
-    for i,off in enumerate(range(0,len(blob),22)):
-        chunk=blob[off:off+22]
-        yield struct.pack("<4sIBB",ident,i,len(chunk),int(off+22>=len(blob)))+chunk.ljust(22,b"\0")
+    if not blob:raise ValueError("Empty transport frame")
+    ident=os.urandom(1)[0]
+    for i,off in enumerate(range(0,len(blob),PAYLOAD)):
+        chunk=blob[off:off+PAYLOAD]
+        if i>=1<<24:raise ValueError("Transfer too large")
+        flags=len(chunk)|(0x80 if off+PAYLOAD>=len(blob) else 0)
+        yield bytes([ident])+i.to_bytes(3,"little")+bytes([flags])+chunk.ljust(PAYLOAD,b"\x00")
 
 class Assembly:
     def __init__(self):
-        self.last_packet=None; self.reset()
+        self.last_packet=None;self.reset()
     def reset(self):
-        self.ident=None; self.index=0; self.data=bytearray()
+        self.ident=None;self.index=0;self.data=bytearray()
     def feed(self,p):
+        if len(p)!=32:raise ValueError("Invalid packet length")
         if p==self.last_packet:return None
-        ident,i,n,end=struct.unpack("<4sIBB",p[:10])
-        if n<1 or n>22 or end not in (0,1) or (not end and n!=22):
-            self.reset(); raise ValueError("Malformed packet")
-        if i==0: self.reset(); self.ident=ident
+        ident=p[0];i=int.from_bytes(p[1:4],"little");flags=p[4]
+        n=flags&31;end=bool(flags&128)
+        if flags&96 or not 1<=n<=PAYLOAD or (not end and n!=PAYLOAD):
+            self.reset();raise ValueError("Malformed packet")
+        if i==0:self.reset();self.ident=ident
         if ident!=self.ident or i!=self.index:
-            self.reset(); raise ValueError("Missing or reordered packet")
-        self.data.extend(p[10:10+n]);self.index+=1;self.last_packet=p
+            self.reset();raise ValueError("Missing or reordered packet")
+        self.data.extend(p[5:5+n]);self.index+=1;self.last_packet=p
         if len(self.data)>LIMIT+65536:
             self.reset();raise ValueError("Transfer too large")
         if end:
@@ -71,10 +85,10 @@ class Wire:
         if line.startswith(b"ERROR"):raise RuntimeError(line.decode(errors="replace"))
         return line
     def send(self,blob,progress=False):
-        count=(len(blob)+21)//22
+        count=(len(blob)+PAYLOAD-1)//PAYLOAD
         source=iter(packets(blob));done=0;start=time.monotonic();last=0
         while True:
-            batch=list(islice(source,4))
+            batch=list(islice(source,BATCH))
             if not batch:break
             self.check();self.s.write(b"B"+bytes([len(batch)])+b"".join(batch))
             deadline=time.monotonic()+5
@@ -84,7 +98,7 @@ class Wire:
             done+=len(batch)
             elapsed=max(time.monotonic()-start,0.001)
             if progress and (elapsed-last>=0.25 or done==count):
-                sent=min(done*22,len(blob));speed=sent/elapsed
+                sent=min(done*PAYLOAD,len(blob));speed=sent/elapsed
                 self.worker.progress.emit(done*100//count)
                 self.worker.speed.emit(f"{speed/1024:.1f} KiB/s • ETA {(len(blob)-sent)/max(speed,1):.0f}s")
                 last=elapsed
@@ -127,6 +141,7 @@ class Worker(QThread):
         if not hmac.compare_digest(ready,b"C"+proof(key,b"ready")):raise ValueError("Peer authentication failed")
         self.log.emit("Secure session established — AES-256-GCM")
         blob=seal(key,name,data)
+        self.log.emit(f"Original: {len(data):,} bytes • encrypted transport: {len(blob):,} bytes")
         w.send(b"D"+blob,True)
         ack=w.receive(30)
         if not hmac.compare_digest(ack,b"A"+proof(key,b"saved",hashlib.sha256(blob).digest())):
@@ -166,8 +181,8 @@ class Worker(QThread):
                 time.sleep(2.5);s.reset_input_buffer();s.write(b"?")
                 deadline=time.monotonic()+3
                 while time.monotonic()<deadline:
-                    if s.readline().strip()==b"READY31":break
-                else:raise RuntimeError("Board not ready; flash AirLink v3.0.2 firmware on BOTH boards")
+                    if s.readline().strip()==b"READY32":break
+                else:raise RuntimeError("Board not ready; flash AirLink v3.1 firmware on BOTH boards")
                 self.log.emit("Radio ready — automatic encryption enabled")
                 w=Wire(s,self)
                 if self.job is not None:self.send_job(w,identity)
