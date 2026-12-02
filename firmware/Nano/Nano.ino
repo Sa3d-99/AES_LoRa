@@ -19,10 +19,10 @@ void command(uint8_t cmd){selectRadio();spi(cmd);deselectRadio();}
 void listen(){
  digitalWrite(CE,LOW);regWrite(0x02,0x02);regWrite(0x00,0x0F);digitalWrite(CE,HIGH);delayMicroseconds(150);
 }
+void beginTransmit(){digitalWrite(CE,LOW);regWrite(0x02,0x03);regWrite(0x00,0x0E);delayMicroseconds(150);}
 bool transmit(const uint8_t *p){
- digitalWrite(CE,LOW);regWrite(0x02,0x03);regWrite(0x00,0x0E);
  regWrite(0x07,0x30);command(0xE1);
- writeBytes(0xA0,p,32);delayMicroseconds(150);
+ writeBytes(0xA0,p,32);
  digitalWrite(CE,HIGH);delayMicroseconds(15);digitalWrite(CE,LOW);
  unsigned long start=millis();bool ok=false;
  while(millis()-start<100){
@@ -30,7 +30,7 @@ bool transmit(const uint8_t *p){
   if(status&0x30){ok=(status&0x20)!=0;break;}
  }
  regWrite(0x07,0x30);if(!ok)command(0xE1);
- listen();return ok;
+ return ok;
 }
 void setup(){
  Serial.begin(500000);Serial.setTimeout(1000);
@@ -49,18 +49,18 @@ void setup(){
  if(regRead(0x05)!=76||regRead(0x03)!=3){
   while(true){Serial.println(F("ERROR RADIO"));delay(1000);}
  }
- regWrite(0x00,0x0F);delay(5);listen();Serial.println(F("READY31"));
+ regWrite(0x00,0x0F);delay(5);listen();Serial.println(F("READY32"));
 }
 void loop(){
  if(Serial.available()){
   int c=Serial.read();
-  if(c=='?')Serial.println(F("READY31"));
+  if(c=='?')Serial.println(F("READY32"));
   if(c=='B'){
    uint8_t count;
-   if(Serial.readBytes((char*)&count,1)!=1 || count<1 || count>4){Serial.println("ERROR BATCH");return;}
-   uint8_t batch[4][32];
+   if(Serial.readBytes((char*)&count,1)!=1 || count<1 || count>12){Serial.println("ERROR BATCH");return;}
+   uint8_t batch[12][32];
    if(Serial.readBytes((char*)batch,count*32)!=count*32){Serial.println("ERROR SERIAL");return;}
-   bool ok=true;
+   bool ok=true;beginTransmit();
    
    for(uint8_t i=0;i<count;i++){
     bool sent=false;
@@ -69,10 +69,10 @@ void loop(){
     }
     if(!sent){Serial.print(F("ERROR RF packet "));Serial.println(i+1);ok=false;break;}
     // Allow the remote MCU to drain its three-packet RX FIFO.
-    delayMicroseconds(1000);
+    delayMicroseconds(450);
    }
    
-   if(ok)Serial.println("OK");
+   listen();if(ok)Serial.println("OK");
   }
  }
  while(!(regRead(0x17)&1)){
