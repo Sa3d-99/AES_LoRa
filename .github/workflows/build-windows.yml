@@ -31,14 +31,16 @@ jobs:
             dist/AirLink.exe
             dist/AirLink-Setup.exe
 
-      - name: Publish tagged release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish versioned release after successful build
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = '${{ github.ref_name }}'
           $version = (Select-String -Path desktop/updater.py -Pattern '^VERSION="([0-9.]+)"').Matches[0].Groups[1].Value
-          if ($tag -ne "v$version") { throw 'Tag/version mismatch' }
-          gh release create $tag dist/AirLink-Setup.exe dist/AirLink.exe --verify-tag --generate-notes
+          $tag = "v$version"
+          if ($env:GITHUB_REF.StartsWith('refs/tags/') -and $env:GITHUB_REF_NAME -ne $tag) { throw 'Tag/version mismatch' }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { Write-Host 'Release already exists; bump version for a new release'; exit 0 }
+          gh release create $tag dist/AirLink-Setup.exe dist/AirLink.exe --target $env:GITHUB_SHA --generate-notes
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
