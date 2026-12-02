@@ -1,7 +1,7 @@
 [Setup]
 AppId=AirLink-AES-NRF24
 AppName=AirLink
-AppVersion=3.0.2
+AppVersion=3.1.0
 DefaultDirName={localappdata}\Programs\AirLink
 DefaultGroupName=AirLink
 PrivilegesRequired=lowest
