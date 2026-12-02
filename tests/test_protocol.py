@@ -51,10 +51,18 @@ class BatchTests(unittest.TestCase):
         a=Assembly();out=None
         for frame in s.frames:
             self.assertEqual(frame[:1],b"B")
-            self.assertTrue(1<=frame[1]<=8)
+            self.assertTrue(1<=frame[1]<=4)
             self.assertEqual(len(frame),2+32*frame[1])
             for i in range(frame[1]):
                 out=a.feed(frame[2+i*32:34+i*32])
         self.assertEqual(out,blob)
         self.assertLess(len(s.frames),(len(blob)+21)//22)
+class RetryTests(unittest.TestCase):
+    def test_duplicate_packets(self):
+        blob=os.urandom(1024);a=Assembly();out=None
+        for p in packets(blob):
+            result=a.feed(p)
+            if result is not None:out=result
+            self.assertIsNone(a.feed(p))
+        self.assertEqual(out,blob)
 if __name__=="__main__":unittest.main()
