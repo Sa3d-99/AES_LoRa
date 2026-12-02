@@ -1,7 +1,7 @@
 import unittest, sys, os
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"desktop"))
-from app import seal, unpack, packets, Assembly
+from app import seal, unpack, packets, Assembly, PAYLOAD, BATCH
 class ProtocolTests(unittest.TestCase):
     def test_roundtrip(self):
         for data in (b"",b"hello",os.urandom(4096)):
@@ -51,12 +51,12 @@ class BatchTests(unittest.TestCase):
         a=Assembly();out=None
         for frame in s.frames:
             self.assertEqual(frame[:1],b"B")
-            self.assertTrue(1<=frame[1]<=4)
+            self.assertTrue(1<=frame[1]<=BATCH)
             self.assertEqual(len(frame),2+32*frame[1])
             for i in range(frame[1]):
                 out=a.feed(frame[2+i*32:34+i*32])
         self.assertEqual(out,blob)
-        self.assertLess(len(s.frames),(len(blob)+21)//22)
+        self.assertLess(len(s.frames),(len(blob)+PAYLOAD-1)//PAYLOAD)
 class RetryTests(unittest.TestCase):
     def test_duplicate_packets(self):
         blob=os.urandom(1024);a=Assembly();out=None
@@ -65,4 +65,16 @@ class RetryTests(unittest.TestCase):
             if result is not None:out=result
             self.assertIsNone(a.feed(p))
         self.assertEqual(out,blob)
+class CompressionTests(unittest.TestCase):
+    def test_compressible_and_random_files(self):
+        key=os.urandom(32)
+        for data in (b"A"*100000,os.urandom(100000),b""):
+            blob=seal(key,"file.bin",data)
+            self.assertEqual(unpack(key,blob),("file.bin",data))
+            if len(data) and data[:100]==b"A"*100:self.assertLess(len(blob),1000)
+            a=Assembly();out=None
+            for p in packets(blob):
+                self.assertEqual(len(p),32)
+                out=a.feed(p)
+            self.assertEqual(out,blob)
 if __name__=="__main__":unittest.main()
