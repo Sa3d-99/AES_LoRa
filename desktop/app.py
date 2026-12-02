@@ -37,17 +37,18 @@ def packets(blob):
 
 class Assembly:
     def __init__(self):
-        self.reset()
+        self.last_packet=None; self.reset()
     def reset(self):
         self.ident=None; self.index=0; self.data=bytearray()
     def feed(self,p):
+        if p==self.last_packet:return None
         ident,i,n,end=struct.unpack("<4sIBB",p[:10])
         if n<1 or n>22 or end not in (0,1) or (not end and n!=22):
             self.reset(); raise ValueError("Malformed packet")
         if i==0: self.reset(); self.ident=ident
         if ident!=self.ident or i!=self.index:
             self.reset(); raise ValueError("Missing or reordered packet")
-        self.data.extend(p[10:10+n]);self.index+=1
+        self.data.extend(p[10:10+n]);self.index+=1;self.last_packet=p
         if len(self.data)>LIMIT+65536:
             self.reset();raise ValueError("Transfer too large")
         if end:
@@ -73,7 +74,7 @@ class Wire:
         count=(len(blob)+21)//22
         source=iter(packets(blob));done=0;start=time.monotonic();last=0
         while True:
-            batch=list(islice(source,8))
+            batch=list(islice(source,4))
             if not batch:break
             self.check();self.s.write(b"B"+bytes([len(batch)])+b"".join(batch))
             deadline=time.monotonic()+5
@@ -87,12 +88,14 @@ class Wire:
                 self.worker.progress.emit(done*100//count)
                 self.worker.speed.emit(f"{speed/1024:.1f} KiB/s • ETA {(len(blob)-sent)/max(speed,1):.0f}s")
                 last=elapsed
-    def receive(self,timeout=None):
+    def receive(self,timeout=None,inactivity=False):
         deadline=None if timeout is None else time.monotonic()+timeout
         while not self.inbox:
             self.check()
             if deadline is not None and time.monotonic()>=deadline:raise TimeoutError("Peer response timed out")
+            before=(self.assembly.ident,self.assembly.index)
             self.read()
+            if inactivity and timeout is not None and before!=(self.assembly.ident,self.assembly.index):deadline=time.monotonic()+timeout
         return self.inbox.popleft()
 
 class Worker(QThread):
@@ -141,7 +144,11 @@ class Worker(QThread):
         time.sleep(0.12);w.send(b"C"+proof(key,b"ready"))
         self.log.emit("Secure session established — awaiting encrypted file")
         # Radio is intentionally slow; a complete 10 MiB transfer can take hours.
-        message=w.receive(12*60*60)
+        message=w.receive(30, inactivity=True)
+        if message[:1]==b"H":
+            w.inbox.appendleft(message)
+            self.log.emit("Previous transfer interrupted; restarting handshake")
+            return
         if message[:1]!=b"D":raise ValueError("Expected encrypted data")
         blob=message[1:]
         name,data=unpack(key,blob)
@@ -159,8 +166,8 @@ class Worker(QThread):
                 time.sleep(2.5);s.reset_input_buffer();s.write(b"?")
                 deadline=time.monotonic()+3
                 while time.monotonic()<deadline:
-                    if s.readline().strip()==b"READY3":break
-                else:raise RuntimeError("Board not ready; flash AirLink v3 firmware on BOTH boards")
+                    if s.readline().strip()==b"READY31":break
+                else:raise RuntimeError("Board not ready; flash AirLink v3.0.2 firmware on BOTH boards")
                 self.log.emit("Radio ready — automatic encryption enabled")
                 w=Wire(s,self)
                 if self.job is not None:self.send_job(w,identity)
@@ -170,7 +177,7 @@ class Worker(QThread):
                         except InterruptedError:break
                         except Exception as e:
                             self.log.emit("Rejected: "+(str(e) or type(e).__name__))
-                            w.assembly.reset();w.inbox.clear()
+                            w.assembly.reset();w.assembly.last_packet=None;w.inbox.clear()
         except InterruptedError:self.log.emit("Stopped")
         except Exception as e:self.log.emit("Error: "+(str(e) or type(e).__name__))
 
