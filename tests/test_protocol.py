@@ -36,4 +36,25 @@ class PairingTests(unittest.TestCase):
             a=Identity(folder,"A")
             self.assertFalse(a.needs_approval(b.public))
             with self.assertRaises(ValueError):a.needs_approval(os.urandom(32))
+class BatchTests(unittest.TestCase):
+    def test_batch_wire(self):
+        from app import Wire
+        from collections import deque
+        class Serial:
+            def __init__(self):self.frames=[]
+            def write(self,p):self.frames.append(p)
+            def readline(self):return b"OK\r\n"
+        class Worker:
+            def isInterruptionRequested(self):return False
+        s=Serial();w=Wire(s,Worker());blob=os.urandom(1024)
+        w.send(blob)
+        a=Assembly();out=None
+        for frame in s.frames:
+            self.assertEqual(frame[:1],b"B")
+            self.assertTrue(1<=frame[1]<=8)
+            self.assertEqual(len(frame),2+32*frame[1])
+            for i in range(frame[1]):
+                out=a.feed(frame[2+i*32:34+i*32])
+        self.assertEqual(out,blob)
+        self.assertLess(len(s.frames),(len(blob)+21)//22)
 if __name__=="__main__":unittest.main()
