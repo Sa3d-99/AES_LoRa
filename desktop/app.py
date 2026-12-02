@@ -92,9 +92,11 @@ class Worker(QThread):
     def approve(self,yes):
         self.approved=yes;self.answer.set()
     def confirm(self,identity,peer):
+        code=fingerprint(identity.public,peer)
+        self.log.emit("Peer verification code: "+code)
         if not identity.needs_approval(peer):return
         self.answer.clear();self.approved=False
-        self.pairing.emit(fingerprint(identity.public,peer))
+        self.pairing.emit(code)
         deadline=time.monotonic()+120
         while not self.answer.wait(0.2):
             if self.isInterruptionRequested():raise InterruptedError("Stopped")
@@ -109,13 +111,13 @@ class Worker(QThread):
         self.confirm(identity,peer)
         ready=w.receive(150)
         if not hmac.compare_digest(ready,b"C"+proof(key,b"ready")):raise ValueError("Peer authentication failed")
-        if identity.peer is None:identity.trust(peer)
         self.log.emit("Secure session established — AES-256-GCM")
         blob=seal(key,name,data)
         w.send(b"D"+blob,True)
         ack=w.receive(30)
         if not hmac.compare_digest(ack,b"A"+proof(key,b"saved",hashlib.sha256(blob).digest())):
             raise ValueError("Receiver did not authenticate delivery")
+        if identity.peer is None:identity.trust(peer)
         self.log.emit("Delivered: receiver authenticated and saved "+name)
     def receive_job(self,w,identity,hello):
         if len(hello)!=49 or hello[:1]!=b"H":raise ValueError("Expected peer handshake")
