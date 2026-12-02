@@ -11,6 +11,7 @@ if not exist ".venv\.airlink-ready" (
   if errorlevel 1 goto fail
   type nul > ".venv\.airlink-ready"
 )
+powershell.exe -NoProfile -Command "$w=New-Object -ComObject WScript.Shell; $p=Join-Path ([Environment]::GetFolderPath('Desktop')) 'AirLink.lnk'; $s=$w.CreateShortcut($p); if (!(Test-Path -LiteralPath $p) -or $s.TargetPath -eq (Join-Path $pwd 'AirLink.bat')) { $s.TargetPath=Join-Path $pwd 'AirLink.bat'; $s.WorkingDirectory=$pwd.Path; $s.IconLocation=(Join-Path $pwd '.venv\Scripts\pythonw.exe')+',0'; $s.Save() }"
 start "" ".venv\Scripts\pythonw.exe" "%CD%\desktop\app.py"
 exit /b 0
 :fail
